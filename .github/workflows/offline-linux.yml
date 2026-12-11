@@ -107,6 +107,14 @@ jobs:
           path: dist/SHA256SUMS
           archive: false
           if-no-files-found: error
+      - name: Stage Linux distribution for S3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3-linux-amd64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
   macos:
     name: macOS (${{ matrix.arch }})
     strategy:
@@ -190,3 +198,89 @@ jobs:
           path: dist/SHA256SUMS-macos-${{ matrix.arch }}
           archive: false
           if-no-files-found: error
+      - name: Stage macOS distribution for S3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3-macos-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+  publish-s3:
+    name: Publish and verify Yandex Object Storage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [linux-amd64, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: s3-linux-amd64
+          path: publish/linux-amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: s3-macos-arm64
+          path: publish/macos-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: s3-macos-x64
+          path: publish/macos-x64
+      - name: Verify local distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd publish/linux-amd64 && sha256sum -c SHA256SUMS)
+          (cd publish/macos-arm64 && sha256sum -c SHA256SUMS-macos-arm64)
+          (cd publish/macos-x64 && sha256sum -c SHA256SUMS-macos-x64)
+          test -n "$(find publish/linux-amd64/apt -name '*.deb' -print -quit)"
+          test -n "$(find publish/linux-amd64 -name '*.rpm' -print -quit)"
+          test -s publish/linux-amd64/apt/Packages
+          test -s publish/linux-amd64/apt/Packages.gz
+          test -s publish/linux-amd64/code-offline-linux-amd64.tar.gz
+          test -n "$(find publish/macos-arm64 -name '*.dmg' -print -quit)"
+          test -n "$(find publish/macos-x64 -name '*.dmg' -print -quit)"
+      - name: Upload packages and verify remote contents
+        shell: bash
+        env:
+          BUCKET: ${{ secrets.S3 }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.ACCESS }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SECRET }}
+          AWS_DEFAULT_REGION: ru-central1
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_PAGER: ''
+        run: |
+          set -euo pipefail
+          : "${BUCKET:?Missing S3 secret}"
+          : "${AWS_ACCESS_KEY_ID:?Missing ACCESS secret}"
+          : "${AWS_SECRET_ACCESS_KEY:?Missing SECRET secret}"
+          endpoint=https://storage.yandexcloud.net
+          version=$(node -p 'require("./package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          prefix="code-offline/$version/$GITHUB_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          aws --version
+          (cd publish && find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256)
+          count=0
+          while IFS= read -r -d '' file; do
+            relative="${file#publish/}"
+            key="$prefix/$relative"
+            uri="s3://$BUCKET/$key"
+            aws --endpoint-url "$endpoint" s3 cp "$file" "$uri" --only-show-errors
+            expected_size=$(stat -c %s "$file")
+            remote_size=$(aws --endpoint-url "$endpoint" s3api head-object --bucket "$BUCKET" --key "$key" --query ContentLength --output text)
+            test "$expected_size" = "$remote_size"
+            expected_hash=$(sha256sum "$file" | cut -d ' ' -f1)
+            remote_hash=$(aws --endpoint-url "$endpoint" s3 cp "$uri" - --only-show-errors | sha256sum | cut -d ' ' -f1)
+            test "$expected_hash" = "$remote_hash"
+            printf 'Verified %s (%s bytes, SHA256 %s)\n' "$relative" "$expected_size" "$expected_hash"
+            count=$((count + 1))
+          done < <(find publish -type f ! -name MANIFEST.sha256 -print0 | sort -z)
+          test "$count" -gt 0
+          # Publish the manifest last as a completion marker.
+          manifest_uri="s3://$BUCKET/$prefix/MANIFEST.sha256"
+          aws --endpoint-url "$endpoint" s3 cp publish/MANIFEST.sha256 "$manifest_uri" --only-show-errors
+          expected=$(sha256sum publish/MANIFEST.sha256 | cut -d ' ' -f1)
+          actual=$(aws --endpoint-url "$endpoint" s3 cp "$manifest_uri" - --only-show-errors | sha256sum | cut -d ' ' -f1)
+          test "$expected" = "$actual"
+          printf 'Verified %s distribution files; release prefix: %s\n' "$count" "$prefix"
