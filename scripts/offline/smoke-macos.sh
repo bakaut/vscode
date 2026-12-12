@@ -63,11 +63,13 @@ NODE
 mkdir -p "$tmp/vsix/extension" "$tmp/data" "$tmp/extensions"
 printf '%s\n' '{"name":"offline-smoke","displayName":"Offline Smoke","publisher":"offline-test","version":"1.0.0","engines":{"vscode":"^1.0.0"},"main":"./main.js","activationEvents":["onStartupFinished"],"capabilities":{"untrustedWorkspaces":{"supported":true}},"contributes":{"snippets":[{"language":"plaintext","path":"./snippets.json"}]}}' > "$tmp/vsix/extension/package.json"
 printf '%s\n' '{}' > "$tmp/vsix/extension/snippets.json"
+cp scripts/offline/smoke-helm.cjs "$tmp/vsix/extension/smoke-helm.cjs"
+cp scripts/offline/bundled-extensions.lock.json "$tmp/vsix/extension/bundled-extensions.lock.json"
 cat > "$tmp/vsix/extension/main.js" <<'JS'
 const vscode = require('vscode');
 const fs = require('node:fs');
 exports.activate = async (context) => {
-  const bundled = ["eamodio.gitlens","ms-python.python","ms-python.vscode-python-envs","ms-python.debugpy","golang.Go","redhat.vscode-xml","redhat.vscode-yaml","mechatroner.rainbow-csv","oderwat.indent-rainbow","mads-hartmann.bash-ide-vscode","redhat.ansible","hashicorp.terraform"];
+  const bundled = require('./bundled-extensions.lock.json').extensions.map(entry => entry.id);
   // The extension host can activate onStartupFinished before all extension
   // descriptions are registered. Wait for the registry to settle, without
   // disabling the assertion or accepting missing bundled extensions.
@@ -90,11 +92,12 @@ exports.activate = async (context) => {
   if (vscode.workspace.getConfiguration('editor').get('fontSize') !== 17) throw Error('Local settings were not saved');
   const cfg = vscode.workspace.getConfiguration();
   const values = Object.fromEntries(['chat.disableAIFeatures','chat.mcp.access','telemetry.telemetryLevel','extensions.autoUpdate','git.autofetch'].map(k => [k, cfg.get(k)]));
+  await require('./smoke-helm.cjs')(context);
   fs.writeFileSync(require('node:path').join(context.extensionPath, 'activated.json'), JSON.stringify(values));
 };
 JS
 printf '%s\n' '<?xml version="1.0" encoding="utf-8"?><PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011"><Metadata><Identity Id="offline-smoke" Version="1.0.0" Publisher="offline-test"/><DisplayName>Offline Smoke</DisplayName></Metadata><Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation><Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets></PackageManifest>' > "$tmp/vsix/extension.vsixmanifest"
-printf '%s\n' '<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="json" ContentType="application/json"/><Default Extension="vsixmanifest" ContentType="text/xml"/></Types>' > "$tmp/vsix/[Content_Types].xml"
+printf '%s\n' '<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="json" ContentType="application/json"/><Default Extension="cjs" ContentType="application/javascript"/><Default Extension="vsixmanifest" ContentType="text/xml"/></Types>' > "$tmp/vsix/[Content_Types].xml"
 (cd "$tmp/vsix" && zip -qr "$tmp/test.vsix" .)
 args=(--user-data-dir "$tmp/data" --extensions-dir "$tmp/extensions")
 "$bin" --version
@@ -109,7 +112,7 @@ unset NODE_OPTIONS
 # Empty windows are trusted without disabling Workspace Trust globally.
 "$electron" --user-data-dir "$tmp/data" --extensions-dir "$tmp/extensions" --new-window --skip-welcome --skip-release-notes --verbose --log trace > "$tmp/desktop.log" 2>&1 &
 pid=$!
-for i in $(seq 1 120); do
+for i in $(seq 1 150); do
   if [[ -s "$CODE_OFFLINE_SMOKE_MARKER" ]]; then break; fi
   if ! kill -0 "$pid" 2>/dev/null; then echo 'Desktop exited before activation'; exit 1; fi
   sleep 1
