@@ -277,10 +277,22 @@ jobs:
             count=$((count + 1))
           done < <(find publish -type f ! -name MANIFEST.sha256 -print0 | sort -z)
           test "$count" -gt 0
+          # Verify exact remote inventory before publishing the completion marker.
+          expected_keys=$(mktemp)
+          remote_keys=$(mktemp)
+          trap 'rm -f "$expected_keys" "$remote_keys"' EXIT
+          find publish -type f ! -name MANIFEST.sha256 -printf '%P\n' | sed "s|^|$prefix/|" | LC_ALL=C sort > "$expected_keys"
+          aws --endpoint-url "$endpoint" s3api list-objects-v2 --bucket "$BUCKET" --prefix "$prefix/" --query 'Contents[].Key' --output json | jq -r '.[]' | LC_ALL=C sort > "$remote_keys"
+          diff -u "$expected_keys" "$remote_keys"
           # Publish the manifest last as a completion marker.
           manifest_uri="s3://$BUCKET/$prefix/MANIFEST.sha256"
           aws --endpoint-url "$endpoint" s3 cp publish/MANIFEST.sha256 "$manifest_uri" --only-show-errors
           expected=$(sha256sum publish/MANIFEST.sha256 | cut -d ' ' -f1)
           actual=$(aws --endpoint-url "$endpoint" s3 cp "$manifest_uri" - --only-show-errors | sha256sum | cut -d ' ' -f1)
           test "$expected" = "$actual"
+          test "$(stat -c %s publish/MANIFEST.sha256)" = "$(aws --endpoint-url "$endpoint" s3api head-object --bucket "$BUCKET" --key "$prefix/MANIFEST.sha256" --query ContentLength --output text)"
+          printf '%s\n' "$prefix/MANIFEST.sha256" >> "$expected_keys"
+          LC_ALL=C sort -o "$expected_keys" "$expected_keys"
+          aws --endpoint-url "$endpoint" s3api list-objects-v2 --bucket "$BUCKET" --prefix "$prefix/" --query 'Contents[].Key' --output json | jq -r '.[]' | LC_ALL=C sort > "$remote_keys"
+          diff -u "$expected_keys" "$remote_keys"
           printf 'Verified %s distribution files; release prefix: %s\n' "$count" "$prefix"
