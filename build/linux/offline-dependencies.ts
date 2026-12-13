@@ -1,4 +1,4 @@
-/* Code Offline AMD64 ABI baseline, measured by dpkg-shlibdeps in Actions run 44478466315.
+/* Code Offline AMD64 ABI baseline, measured by dpkg-shlibdeps in Actions run 49138145252 (VS Code 1.150.0).
  * Keep exact comparison enabled; review future ABI changes explicitly.
  */
 export const offlineDebAmd64Deps: readonly string[] = [
@@ -34,6 +34,7 @@ export const offlineDebAmd64Deps: readonly string[] = [
 	'libudev1 (>= 183)',
 	'libx11-6',
 	'libx11-6 (>= 2:1.4.99.1)',
+	'libx11-xcb1',
 	'libxcb1 (>= 1.9.2)',
 	'libxcomposite1 (>= 1:0.4.4-1)',
 	'libxdamage1 (>= 1:1.1)',
