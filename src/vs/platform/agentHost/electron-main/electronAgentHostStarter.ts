@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import product from '../../product/common/product.js';
 import { DeferredPromise } from '../../../base/common/async.js';
 import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../base/common/lifecycle.js';
 import { Emitter } from '../../../base/common/event.js';
@@ -35,6 +36,7 @@ import { deepClone } from '../../../base/common/objects.js';
 import '../common/agentHostStarter.config.contribution.js';
 import { AgentHostAhpJsonlLoggingEnvVar } from '../common/ahpJsonlLogger.js';
 import { AgentHostWakeNetworkMonitor } from '../common/agentHostWakeNetworkMonitor.js';
+import { AgentHostElectronPowerSaveBlocker } from './agentHostPowerSaveBlocker.js';
 
 /** The distributed notification macOS posts when it changes which apps it trusts for Accessibility. */
 const MacAccessibilityTrustChangedNotification = 'com.apple.accessibility.api';
@@ -89,6 +91,7 @@ export class ElectronAgentHostStarter extends Disposable implements IAgentHostSt
 			}
 		}));
 		this._register(this._lifecycleMainService.onWillShutdown(event => this._onWillShutdown.fire({
+			restart: this._lifecycleMainService.willRestart,
 			join: promise => event.join('join.agentHost', promise),
 		})));
 
@@ -144,6 +147,7 @@ export class ElectronAgentHostStarter extends Disposable implements IAgentHostSt
 	}
 
 	async start(): Promise<IAgentHostConnection> {
+		if (product.applicationName === 'code-offline') { throw new Error('Agent Host is disabled in Code Offline'); }
 		if (this.utilityProcess) {
 			throw new Error('Agent Host utility process is already running.');
 		}
@@ -215,6 +219,10 @@ export class ElectronAgentHostStarter extends Disposable implements IAgentHostSt
 			sampleMemory: pid => this._sampleProcessMemory(pid),
 			getExitContext: exitTime => this._getExitContext(exitTime),
 		});
+		const store = new DisposableStore();
+		store.add(exitDiagnostics);
+		const powerSaveBlocker = store.add(new AgentHostElectronPowerSaveBlocker(this._logService));
+		store.add(utilityProcess.onMessage(message => powerSaveBlocker.handleMessage(message)));
 
 		try {
 			if (!utilityProcess.start({
@@ -247,8 +255,6 @@ export class ElectronAgentHostStarter extends Disposable implements IAgentHostSt
 			const client = new MessagePortClient(port, AgentHostMainProcessConnectionContext);
 			const managementService = ProxyChannel.toService<IAgentHostManagementService>(client.getChannel(AgentHostIpcChannels.Management));
 
-			const store = new DisposableStore();
-			store.add(exitDiagnostics);
 			this._managementService = managementService;
 			store.add(toDisposable(() => {
 				if (this._managementService === managementService) {
@@ -291,10 +297,10 @@ export class ElectronAgentHostStarter extends Disposable implements IAgentHostSt
 				client,
 				store,
 				onDidProcessExit: exitDiagnostics.onDidExit,
-				shutdown: () => managementService.shutdown(),
+				shutdown: options => managementService.shutdown(options),
 			};
 		} catch (error) {
-			exitDiagnostics.dispose();
+			store.dispose();
 			this._disposeUtilityProcess(utilityProcess);
 			if (isFatalAgentHostStartError(error)) {
 				throw toFatalAgentHostStartError(error);

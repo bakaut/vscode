@@ -237,11 +237,11 @@ import './contrib/chat/browser/chat.view.contribution.js';
 import './contrib/inlineChat/browser/inlineChat.contribution.js';
 
 // Copilot Voice
-import './contrib/agentsVoice/browser/agentsVoice.contribution.js';
 import './contrib/mcp/browser/mcp.contribution.js';
 import './contrib/mcp/browser/mcp.view.contribution.js';
 import './contrib/chat/browser/chatSessions/chatSessions.contribution.js';
 import './contrib/sessions/browser/editorWindow/editorWindowSessions.contribution.js';
+import './contrib/sessionChanges/browser/sessionChanges.contribution.js';
 import './contrib/sessions/browser/sessionInputBanners/sessionWorktreeCleanup.contribution.js';
 import './contrib/sessions/browser/chatView/chatViewOpenInChatPart.contribution.js';
 import './contrib/sessions/providers/agentsView/browser/agentsViewProviders.contribution.js';
@@ -252,6 +252,11 @@ import './contrib/sessions/browser/agentsView/agentHostWorktreeChatResolver.cont
 import './contrib/chat/browser/contextContrib/chatContext.contribution.js';
 import './contrib/imageCarousel/browser/imageCarousel.contribution.js';
 import './contrib/sessions/browser/chatView/chatViewSessionsList.contribution.js';
+// Continue on > Web and Mobile for cloud and local sessions
+import './contrib/sessions/browser/openOn/sessionOpenOn.contribution.js';
+// Forwarded ports of the cloud sandbox a chat runs in
+import './contrib/sessions/browser/sessionPorts/editorWindowSessionPorts.contribution.js';
+import './contrib/sessions/providers/remoteAgentHost/browser/editorCloudSandboxPorts.contribution.js';
 
 // Screenshot Tool
 import './contrib/screenshotTool/browser/screenshotTool.contribution.js';
@@ -322,6 +327,9 @@ import './contrib/mergeEditor/browser/mergeEditor.contribution.js';
 // Multi Diff Editor
 import './contrib/multiDiffEditor/browser/multiDiffEditor.contribution.js';
 
+// Named Layouts
+import './contrib/namedLayouts/browser/namedLayouts.contribution.js';
+
 // Commands
 import './contrib/commands/common/commands.contribution.js';
 
@@ -367,8 +375,6 @@ import './contrib/modernUI/browser/modernUI.contribution.js';
 import './contrib/tasks/browser/task.contribution.js';
 
 // Remote
-import './contrib/remote/common/remote.contribution.js';
-import './contrib/remote/browser/remote.contribution.js';
 
 // Emmet
 import './contrib/emmet/browser/emmet.contribution.js';
@@ -401,11 +407,8 @@ import './contrib/inlayHints/browser/inlayHintsAccessibilty.js';
 import './contrib/themes/browser/themes.contribution.js';
 
 // Update
-import './contrib/update/browser/update.contribution.js';
 
 // Surveys
-import './contrib/surveys/browser/nps.contribution.js';
-import './contrib/surveys/browser/languageSurveys.contribution.js';
 
 // Welcome
 import './contrib/welcomeGettingStarted/browser/gettingStarted.contribution.js';
@@ -418,9 +421,6 @@ import './contrib/welcomeOnboarding/browser/welcomeOnboarding.contribution.js';
 
 // Onboarding (scenario engine)
 import './contrib/onboarding/browser/onboarding.contribution.js';
-import './contrib/chat/browser/onboarding/modelPickerTryout.contribution.js';
-import './contrib/chat/browser/onboarding/chatInputSpotlightTour.js';
-import './contrib/chat/browser/onboarding/agentPickerSpotlight.contribution.js';
 import './contrib/codeEditor/browser/diffEditorTryout.contribution.js';
 
 // Call Hierarchy
@@ -440,10 +440,8 @@ import './contrib/languageDetection/browser/languageDetection.contribution.js';
 import './contrib/languageStatus/browser/languageStatus.contribution.js';
 
 // Authentication
-import './contrib/authentication/browser/authentication.contribution.js';
 
 // User Data Sync
-import './contrib/userDataSync/browser/userDataSync.contribution.js';
 
 // User Data Profiles
 import './contrib/userDataProfile/browser/userDataProfile.contribution.js';
@@ -452,7 +450,6 @@ import './contrib/userDataProfile/browser/userDataProfile.contribution.js';
 import './contrib/editSessions/browser/editSessions.contribution.js';
 
 // Remote Coding Agents
-import './contrib/remoteCodingAgents/browser/remoteCodingAgents.contribution.js';
 
 // Code Actions
 import './contrib/codeActions/browser/codeActions.contribution.js';
@@ -478,7 +475,6 @@ import './contrib/list/browser/list.contribution.js';
 import './contrib/accessibilitySignals/browser/accessibilitySignal.contribution.js';
 
 // Bracket Pair Colorizer 2 Telemetry
-import './contrib/bracketPairColorizer2Telemetry/browser/bracketPairColorizer2Telemetry.contribution.js';
 
 // Accessibility
 import './contrib/accessibility/browser/accessibility.contribution.js';
@@ -499,7 +495,9 @@ import './contrib/inlineCompletions/browser/inlineCompletions.contribution.js';
 import './contrib/dropOrPasteInto/browser/dropOrPasteInto.contribution.js';
 
 // Edit Telemetry
-import './contrib/editTelemetry/browser/editTelemetry.contribution.js';
+
+// AI Tool Usage
+import './contrib/aiToolUsage/browser/aiToolUsage.contribution.js';
 
 // Opener
 import './contrib/opener/browser/opener.contribution.js';

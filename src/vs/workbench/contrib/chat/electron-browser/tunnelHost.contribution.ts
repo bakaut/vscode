@@ -23,9 +23,9 @@ import { INACTIVE_TUNNEL_MODE, IRemoteTunnelService, TunnelMode, TunnelStatus } 
 import { IsSessionsWindowContext, RemoteNameContext } from '../../../common/contextkeys.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { ChatContextKeyExprs, ChatContextKeys } from '../common/actions/chatContextKeys.js';
-import { IRemoteTunnelStartOptions, RemoteTunnelCommandIds } from '../../remoteTunnel/electron-browser/remoteTunnel.contribution.js';
+import { IRemoteTunnelStartOptions, RemoteTunnelCommandIds, RemoteTunnelStartResult } from '../../remoteTunnel/electron-browser/remoteTunnel.contribution.js';
 import { RemoteConnectionsActionViewItem } from './toggleRemoteConnectionsActionViewItem.js';
-import { getRemoteConnectionsToggleFailure, getRemoteTunnelAccessState, RemoteConnectionsCompactMenuSettingId, RemoteConnectionsFailureReason, RemoteConnectionsToggleResult } from './remoteConnectionsSharing.js';
+import { getRemoteConnectionsToggleFailure, getRemoteTunnelAccessState, RemoteConnectionsCompactMenuSettingId, RemoteConnectionsFailureReason, RemoteConnectionsShowConnectedDevicesSettingId, RemoteConnectionsToggleResult } from './remoteConnectionsSharing.js';
 
 export const TUNNEL_HOST_SHARING_KEY = 'tunnelHostSharing';
 export const TUNNEL_HOST_SHARING_CONTEXT = new RawContextKey<boolean>(TUNNEL_HOST_SHARING_KEY, false);
@@ -69,12 +69,10 @@ export async function executeToggleRemoteConnections(accessor: ServicesAccessor,
 	]);
 	const state = getRemoteTunnelAccessState(mode, status);
 	const command = state.isSharing || state.isConnecting ? RemoteTunnelCommandIds.turnOff : RemoteTunnelCommandIds.turnOn;
-	if (command === RemoteTunnelCommandIds.turnOn && startOptions) {
-		await commandService.executeCommand(command, startOptions);
-	} else {
-		await commandService.executeCommand(command);
-	}
-	return 'completed';
+	const result = command === RemoteTunnelCommandIds.turnOn && startOptions
+		? await commandService.executeCommand<RemoteTunnelStartResult>(command, startOptions)
+		: await commandService.executeCommand<RemoteTunnelStartResult>(command);
+	return result === 'canceled' ? result : 'completed';
 }
 
 export class TunnelHostContribution extends Disposable implements IWorkbenchContribution {
@@ -204,10 +202,19 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 		[RemoteConnectionsCompactMenuSettingId]: {
 			type: 'boolean',
 			default: false,
+			agentsWindow: { default: true },
 			scope: ConfigurationScope.APPLICATION,
 			tags: ['experimental'],
 			experiment: { mode: 'auto' },
 			description: localize('chat.remoteConnections.compactMenu', "Controls whether the Remote Connections menu shows each connection method on a single line, with its explanation on hover."),
+		},
+		[RemoteConnectionsShowConnectedDevicesSettingId]: {
+			type: 'boolean',
+			default: false,
+			scope: ConfigurationScope.APPLICATION,
+			tags: ['experimental'],
+			experiment: { mode: 'auto' },
+			description: localize('chat.remoteConnections.showConnectedDevices', "Controls whether the Remote Connections button shows how many other devices are connected while this computer is shared."),
 		},
 	},
 });

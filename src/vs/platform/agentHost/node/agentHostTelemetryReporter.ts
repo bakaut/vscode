@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import type { LanguageModelToolApprovalClassification, LanguageModelToolInvokedClassification, LanguageModelToolInvokedEvent } from '../../telemetry/common/languageModelToolTelemetry.js';
-import { ITelemetryService, normalizeModelRouterTelemetryId } from '../../telemetry/common/telemetry.js';
+import { ITelemetryService, normalizeModelRouterTelemetryId, TelemetryLevel } from '../../telemetry/common/telemetry.js';
 import { TelemetryTrustedValue } from '../../telemetry/common/telemetryUtils.js';
 import { hash } from '../../../base/common/hash.js';
 import { createDecorator } from '../../instantiation/common/instantiation.js';
@@ -27,13 +27,16 @@ import { getAgentHostChatId, isSubagentSession, type ISessionWithDefaultChat } f
 import { IAgentHostOTelService, NullAgentHostOTelService } from '../common/otel/agentHostOTelService.js';
 import type { ToolInvokedResult } from './agentHostToolCallTracker.js';
 import type { AutomaticTitleGenerationStrategy } from './agentHostSessionTitleController.js';
-import { multiplexProperties, type IAgentHostRestrictedTelemetry, type IAgentHostRestrictedTelemetryContext } from './agentHostRestrictedTelemetry.js';
+import { multiplexProperties, type IAgentHostRestrictedTelemetry, type IAgentHostRestrictedTelemetryContext, type TelemetryMeasurements, type TelemetryProps } from './agentHostRestrictedTelemetry.js';
 import { AgentHostClientType } from '../common/agentHostClientInfo.js';
 import { AgentHostClientConnectionKind, AgentHostLaunchKind, AgentHostTransportKind, type AgentHostPrewarmSkipReason, type CodexModelProvider, type AgentHostProviderSendStage, type AgentHostTurnFailureStage, type AgentHostTurnSendStage, type IAgentHostClientTelemetryContext, type IAgentProviderTurnTelemetryContext, type ICodexAccountTelemetryContext } from '../common/agentHostTelemetry.js';
 import { isAgentHostTelemetryService } from './agentHostTelemetryService.js';
 import { toCopilotTelemetryData } from './shared/copilotSkuTelemetry.js';
 import { getCodexAccountTelemetryData, type CodexAccountTelemetryClassification } from './codex/codexAccountTelemetry.js';
 import { groupAgentHostProviderTimings, sanitizeAgentHostProviderTiming, type AgentHostProviderTimingMeasurement, type AgentHostProviderTimingMeasurements, type IAgentHostProviderTiming } from '../common/agentHostProviderTiming.js';
+import { redactMcpRoutingProxyToolName, toTelemetryToolId } from './agentHostToolTelemetryId.js';
+
+type ScopedChatTelemetry = () => Promise<IAgentHostRestrictedTelemetryContext | undefined>;
 
 /* __GDPR__
 	"copilot-chat/conversation.messageText": {
@@ -441,9 +444,14 @@ export interface IAgentHostTurnCompletedEvent extends IAgentHostEventTelemetry, 
 	steeredFromTurn?: string;
 	interactionIds?: string;
 	interactionIdsTruncated?: boolean;
+	steeringDelivery?: IAgentTurnInteraction['steeringDelivery'];
 	codexModelProvider?: CodexModelProvider;
 	usedPrewarmedSession?: boolean;
 	prewarmedSessionDiscardReason?: string;
+	prewarmReadyAfterTurnStartMs?: number;
+	prewarmReadyBeforeTurnStartMs?: number;
+	prewarmLaunchCount?: number;
+	prewarmWarmUpComplete?: boolean;
 	prewarmSkipReason?: AgentHostPrewarmSkipReason;
 	hostRootTurnOrdinal?: number;
 	hostProcessAgeMs?: number;
@@ -505,9 +513,14 @@ export type IAgentHostTurnCompletedClassification = IAgentHostEventClassificatio
 	steeredFromTurn?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Immediate host steering predecessor. Runtime agreement is reported separately by turnSteered.' };
 	interactionIds?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'JSON array of up to 64 distinct interaction IDs observed for this execution turn.' };
 	interactionIdsTruncated?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Whether more distinct interactions were observed than could be retained.' };
+	steeringDelivery?: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Provider-confirmed delivery of a host steering submission: steering, idle, queued, or unknown while confirmation is unavailable. Omitted for providers or turns without delivery tracking.' };
 	codexModelProvider?: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Bounded model provider actually used by a Codex turn: openai, copilot, other, or unknown.' };
 	usedPrewarmedSession?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Whether the turn claimed a provider session that was started before the first message; absent when it did not.' };
 	prewarmedSessionDiscardReason?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Bounded reason the turn discarded a provider session started before the first message and launched one instead, such as modelChanged or clientToolsChanged; absent when it did not.' };
+	prewarmReadyAfterTurnStartMs?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: milliseconds after the turn started that the session became ready (0 when it was ready before), which the send spent waiting for it; absent otherwise.' };
+	prewarmReadyBeforeTurnStartMs?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: milliseconds the session had been ready before the turn started (0 when it became ready during the turn); absent otherwise.' };
+	prewarmLaunchCount?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: the warm launches of the draft, including the used one; more than one means it was warmed again, for example after a model change; absent otherwise.' };
+	prewarmWarmUpComplete?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: whether its background warm-up (MCP startup and tool initialization) had finished; absent otherwise.' };
 	prewarmSkipReason?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Bounded reason the turn launched a deferred provider session without one started before the first message to claim or discard, such as disabled, expired or customizationsPending; absent otherwise.' };
 	hostRootTurnOrdinal?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'One-based root-turn ordinal over the agent host process lifetime, captured at turn start and excluding subagent turns.' };
 	hostProcessAgeMs?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Agent host process age in milliseconds captured at root turn start, not completion.' };
@@ -523,7 +536,7 @@ export type IAgentHostTurnCompletedClassification = IAgentHostEventClassificatio
 	timeToFirstProgress: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Time in milliseconds from turn start to the first visible progress (text delta, response part, tool call start, or reasoning).' };
 	timeToFirstSubstantiveProgress: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Time in milliseconds from turn start to the first visible progress that advances the user request, excluding host bookkeeping such as the chat rename tool call.' };
 	timeToFirstEdit: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Cumulative provider-dispatch time in milliseconds through the first accepted response that requests a built-in file edit. Excludes prompt construction, retry backoff, tool execution, confirmations, and post-response processing.' };
-	startedWithSteering: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether the provider promoted a steering message into this turn. Time to first edit remains a per-turn measurement, not a cumulative measurement across the preceding turn.' };
+	startedWithSteering: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether this turn began with confirmed steering delivery when steeringDelivery is present; otherwise the provider-promoted steering classification. Time to first edit is measured per execution turn.' };
 	receivedSteering: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether a steering message was submitted to this chat while this turn was active, regardless of whether the provider consumed it. Previously recorded time to first edit is preserved.' };
 	sendStageWorkingDirectoryMs: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Time in milliseconds the host spent resolving the working directory before dispatching the turn, including first-send worktree creation.' };
 	sendStageModelSelectionMs: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Time in milliseconds the host spent applying the model and agent selection on the provider before dispatching the turn.' };
@@ -575,6 +588,10 @@ export interface IAgentHostTurnFailedEvent extends IAgentHostEventTelemetry, IAg
 	failureStage: AgentHostTurnFailureStage;
 	usedPrewarmedSession?: boolean;
 	prewarmedSessionDiscardReason?: string;
+	prewarmReadyAfterTurnStartMs?: number;
+	prewarmReadyBeforeTurnStartMs?: number;
+	prewarmLaunchCount?: number;
+	prewarmWarmUpComplete?: boolean;
 	prewarmSkipReason?: AgentHostPrewarmSkipReason;
 	errorType: string;
 	errorName: string | undefined;
@@ -595,6 +612,10 @@ export type IAgentHostTurnFailedClassification = IAgentHostEventClassification &
 	failureStage: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The bounded stage at which the agent host turn failed.' };
 	usedPrewarmedSession?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Whether the failed turn claimed a provider session that was started before the first message; absent when it did not.' };
 	prewarmedSessionDiscardReason?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Bounded reason the failed turn discarded a provider session started before the first message and launched one instead; absent when it did not.' };
+	prewarmReadyAfterTurnStartMs?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: milliseconds after the turn started that the session became ready (0 when it was ready before), which the send spent waiting for it; absent otherwise.' };
+	prewarmReadyBeforeTurnStartMs?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: milliseconds the session had been ready before the turn started (0 when it became ready during the turn); absent otherwise.' };
+	prewarmLaunchCount?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: the warm launches of the draft, including the used one; more than one means it was warmed again, for example after a model change; absent otherwise.' };
+	prewarmWarmUpComplete?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'For a turn that used a pre-warmed provider session: whether its background warm-up (MCP startup and tool initialization) had finished; absent otherwise.' };
 	prewarmSkipReason?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Bounded reason the failed turn launched a deferred provider session without one started before the first message to claim or discard; absent otherwise.' };
 	errorType: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The structured agent host or provider error type.' };
 	errorName: { classification: 'CallstackOrException'; purpose: 'PerformanceAndHealth'; comment: 'The name of the exception, when available.' };
@@ -661,6 +682,20 @@ export interface IAgentHostTurnCompletedReport extends IAgentHostTurnAttributedR
 	directBilledNanoAiu: number | undefined;
 	modelCallCount: number;
 }
+
+type ModelCallUsageCountedEvent = {
+	sdkSessionId: string;
+	modelCallId: string;
+	usageCountedInTurnId: string;
+};
+
+type ModelCallUsageCountedClassification = {
+	owner: 'amunger';
+	comment: 'Identifies the accounting turn for a Copilot root model usage report so its placement can be compared with the call owner.';
+	sdkSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'SDK session containing the model call.' };
+	modelCallId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'SDK API call identifier shared with model-call correlation and response telemetry.' };
+	usageCountedInTurnId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Agent Host execution turn accumulating the reported root model usage.' };
+};
 
 interface IRequestTokenUsageEvent extends IAgentHostEventTelemetry, Omit<IAgentTokenUsageSummary, 'model'> {
 	provider: string;
@@ -829,7 +864,7 @@ export type IAgentHostTurnHungClassification = IAgentHostEventClassification & C
 	providerSessionState?: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The bounded provider session state when the hang watchdog fired.' };
 	initiatorClientConnectionState: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the client that initiated the turn was still connected when the hang watchdog fired, or unknown when the client could not be identified.' };
 	blockedOn: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The kind of outstanding user-blocking session input request, when there is one. Client tool execution is not counted, since it is delegated work rather than a prompt.' };
-	toolId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The identifier of the tool the turn appears to be stuck on. When hangReason is waitingOnUser this is the tool gated by the blocking request, which is exact; when it is runningTool this is the longest-running in-flight tool call, which is a best guess when several are running. Undefined when no tool explains the hang.' };
+	toolId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'A tool name defined by the agent host, its providers or VS Code, or a sha256: hash of any other name. Identifies the blocking tool for waitingOnUser or the longest-running tool for runningTool; undefined when no tool explains the hang.' };
 	toolSourceKind: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the stuck tool is provided by the agent host, an MCP server, or a client.' };
 	inFlightToolCallCount: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Number of tool calls that had started but not completed when the watchdog fired. When hangReason is runningTool, a value above one means toolId is a best guess among several running tools; when it is waitingOnUser, toolId comes from the blocking request and is exact regardless of this count.' };
 	quietTimeMs: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Time in milliseconds since the last observed turn activity.' };
@@ -860,6 +895,8 @@ export interface IAgentHostTurnHungReport extends IAgentHostTurnAttributedReport
 	blockedOn: SessionInputRequestKind | undefined;
 	toolId: string | undefined;
 	toolSourceKind: string | undefined;
+	/** Configuration source of the stuck MCP tool, used only to decide whether its name can be reported. */
+	mcpSourceKind?: McpServerSource;
 	inFlightToolCallCount: number;
 	quietTimeMs: number;
 	turnElapsedMs: number;
@@ -1162,13 +1199,15 @@ export type IAgentHostToolInvokedEvent = LanguageModelToolInvokedEvent & IAgentH
 	mcpSourceKind?: McpServerSource;
 };
 
-export type IAgentHostToolInvokedClassification = Omit<LanguageModelToolInvokedClassification, 'provider' | 'chatSessionId' | 'owner' | 'comment'> & IAgentHostEventClassification & IAgentHostSubagentKindClassification & {
+export type IAgentHostToolInvokedClassification = Omit<LanguageModelToolInvokedClassification, 'provider' | 'chatSessionId' | 'toolId' | 'toolSourceKind' | 'owner' | 'comment'> & IAgentHostEventClassification & IAgentHostSubagentKindClassification & {
+	toolId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'A tool name defined by the agent host, its providers, VS Code or a bundled MCP server, or a sha256: hash of any other name and of every tool the session does not offer (toolSourceKind unknown).' };
+	toolSourceKind: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Who provides the tool: agentHost, mcp, client, or unknown (a tool the session does not offer).' };
 	provider: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The Agent Host provider that invoked the tool.' };
 	agentSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The Agent Host session identifier.' };
 	chatSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The chat identifier within the Agent Host session.' };
 	isSubagentSession: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether the tool call belongs to a subagent session.' };
 	mcpSourceKind?: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Configuration source of an MCP tool: user, workspace, plugin, builtin, managed, or account. Managed MCP tools include Copilot connectors.' };
-	errorCode: { classification: 'CallstackOrException'; purpose: 'PerformanceAndHealth'; comment: 'The tool failure code, when available.' };
+	errorCode: { classification: 'CallstackOrException'; purpose: 'PerformanceAndHealth'; comment: 'The tool failure code, when available; toolNotFound when the session does not offer the tool.' };
 	owner: 'roblourens';
 	comment: 'Tracks Agent Host tool invocations with Agent Host correlation and optional failure codes.';
 };
@@ -1250,7 +1289,7 @@ export type IAgentHostToolCallDetailsClassification = IAgentHostEventClassificat
 	conversationId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The agent host session identifier, retained for compatibility.' };
 	requestId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The identifier of the current turn request.' };
 	responseType: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the turn completed successfully, was cancelled, or failed.' };
-	toolCounts: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The number of times each tool was requested during the turn.' };
+	toolCounts: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The number of times each tool was requested during the turn, keyed by a tool name the agent host, a provider or VS Code defines, or a sha256: hash of any other name.' };
 	model: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The model used for the final model call in the turn, when known.' };
 	numRequests: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of model-call rounds in the turn.' };
 	turnIndex: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The zero-based turn ordinal within the agent host session.' };
@@ -1276,6 +1315,8 @@ export interface IAgentHostToolCallDetailsReport extends IAgentHostTurnAttribute
 	responseType: AgentHostToolCallResponseType;
 	/** Count of invocations keyed by tool name, across all rounds in the turn. */
 	toolCounts: Record<string, number>;
+	/** Counted tool names whose calls came from MCP servers the runtime reports as bundled, used only to report them by name. */
+	bundledMcpToolNames?: readonly string[];
 	/** Names of the tools offered to the model for this turn. */
 	availableTools: readonly string[];
 	/** Number of model-call rounds in the turn, including the final tool-free response round (matches the extension's `toolCallRounds.length`). */
@@ -1296,6 +1337,8 @@ export interface IAgentHostToolApprovalReport extends IAgentHostTurnAttributedRe
 	turnId: string;
 	toolId: string;
 	toolSourceKind: string;
+	/** Configuration source of an MCP tool, used only to decide whether its name can be reported. */
+	mcpSourceKind?: McpServerSource;
 	confirmKind: AgentHostToolApprovalConfirmKind;
 	decisionSource?: string;
 	permissionResult?: string;
@@ -1385,6 +1428,12 @@ export interface IAgentHostSkillInvokedReport extends IAgentHostTurnAttributedRe
 	sdkEventId: string;
 	trigger: string | undefined;
 	isSubagentInvocation: boolean;
+	/** Where the runtime discovered the skill, bounded to its known values. */
+	skillSource: string;
+	/** Who shipped the skill: `vscode`, `runtime`, or `other`. */
+	skillOrigin: string;
+	/** The skill name, only when VS Code or the bundled runtime shipped the skill. */
+	skillName: string | undefined;
 }
 
 type IAgentHostSkillInvokedEvent = IAgentHostEventTelemetry & {
@@ -1395,11 +1444,14 @@ type IAgentHostSkillInvokedEvent = IAgentHostEventTelemetry & {
 	sdkEventId: string;
 	trigger: string;
 	isSubagentInvocation: boolean;
+	skillSource: string;
+	skillOrigin: string;
+	skillName: string | undefined;
 };
 
 type IAgentHostSkillInvokedClassification = IAgentHostEventClassification & {
 	owner: 'bhavyaus';
-	comment: 'Records what triggered each agent host skill invocation, to tell skills the agent chose apart from skills the user ran. Skill identity is on copilotSdk/skill_invoked, joined by sdkEventId.';
+	comment: 'Records what triggered each agent host skill invocation and where the skill came from, to tell skills the agent chose apart from skills the user ran and to measure built-in skills. Names only skills that VS Code or the bundled Copilot runtime ship; other skills are identified by hash on copilotSdk/skill_invoked, joined by sdkEventId.';
 	provider: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The agent host provider that invoked the skill.' };
 	agentSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The agent host session identifier.' };
 	chatSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The chat identifier within the agent host session; the subagent chat for subagent invocations.' };
@@ -1407,6 +1459,9 @@ type IAgentHostSkillInvokedClassification = IAgentHostEventClassification & {
 	sdkEventId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The SDK skill invocation event identifier; equals event_id on copilotSdk/skill_invoked.' };
 	trigger: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'What triggered the invocation: agent-invoked (the model chose the skill), user-invoked (slash command or UI), context-load (preloaded by a custom agent or subagent), or unknown.' };
 	isSubagentInvocation: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether a subagent, rather than the main agent, invoked the skill.' };
+	skillSource: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Where the runtime discovered the skill: project, inherited, personal-copilot, personal-agents, custom, plugin, builtin, remote, sdk, mcp, other, or unknown.' };
+	skillOrigin: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Who shipped the skill: vscode (installed with VS Code or served by the agent host), runtime (built into the Copilot runtime or one of its bundled plugins), or other.' };
+	skillName: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Name of a skill that VS Code or the bundled Copilot runtime ship. Absent for every other skill, whose name could identify a user.' };
 };
 
 export type AgentHostRepoInfoResult = 'success' | 'filesChanged' | 'diffTooLarge' | 'noChanges' | 'tooManyChanges' | 'mergeBaseTooOld' | 'virtualFileSystem' | 'tooManyCommits';
@@ -1450,7 +1505,7 @@ export type IAgentHostToolCallStalledClassification = IAgentHostEventClassificat
 	isSubagentSession: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Whether the stalled tool call belongs to a subagent session.' };
 	blockerKind: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the tool call is waiting for confirmation or client execution.' };
 	toolCallId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The tool call identifier, matching agentHost.toolInvoked and the eventual stalled completion event.' };
-	toolId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The identifier of the stalled tool.' };
+	toolId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The stalled tool: a name defined by the agent host, its providers, VS Code or a bundled MCP server, or a sha256: hash of any other name.' };
 	toolSourceKind: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the stalled tool is provided by the agent host, an MCP server, or a client.' };
 	executorClientConnectionState: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the delegated executor client was connected when a client-execution stall was reported; unknown when the client had not been observed and omitted for other blocker kinds.' };
 	stalledTimeMs: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Time in milliseconds that the tool call has remained blocked.' };
@@ -1468,6 +1523,8 @@ export interface IAgentHostToolCallStalledReport extends IAgentHostTurnAttribute
 	toolCallId: string;
 	toolId: string;
 	toolSourceKind: string;
+	/** Configuration source of an MCP tool, used only to decide whether its name can be reported. */
+	mcpSourceKind?: McpServerSource;
 	executorClientConnectionState: AgentHostExecutorClientConnectionState | undefined;
 	stalledTimeMs: number;
 }
@@ -1493,7 +1550,7 @@ export type IAgentHostStalledToolCallCompletedClassification = IAgentHostEventCl
 	isSubagentSession: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Whether the completed tool call belongs to a subagent session.' };
 	blockerKind: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the tool call had stalled waiting for confirmation or client execution.' };
 	toolCallId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The tool call identifier, matching the originating stall and agentHost.toolInvoked events.' };
-	toolId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The identifier of the completed tool.' };
+	toolId: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The completed tool: a name defined by the agent host, its providers, VS Code or a bundled MCP server, or a sha256: hash of any other name.' };
 	toolSourceKind: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the completed tool is provided by the agent host, an MCP server, or a client.' };
 	executorClientConnectionState: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'The delegated executor client connection state captured when the client-execution stall was reported; omitted for other blocker kinds.' };
 	result: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the stalled tool call eventually completed successfully, with an error, or through user cancellation.' };
@@ -1513,6 +1570,8 @@ export interface IAgentHostStalledToolCallCompletedReport extends IAgentHostTurn
 	toolCallId: string;
 	toolId: string;
 	toolSourceKind: string;
+	/** Configuration source of an MCP tool, used only to decide whether its name can be reported. */
+	mcpSourceKind?: McpServerSource;
 	executorClientConnectionState: AgentHostExecutorClientConnectionState | undefined;
 	result: ToolInvokedResult;
 	totalTimeMs: number;
@@ -1555,11 +1614,15 @@ function toProviderStageMeasurements(durations: ReadonlyMap<AgentHostProviderSen
 }
 
 /** Projects whether a turn used a pre-warmed provider session, why it discarded one, or why it found none to claim, omitting each when absent. */
-function prewarmedSessionTelemetry(context: IAgentProviderTurnTelemetryContext | undefined): { usedPrewarmedSession?: boolean; prewarmedSessionDiscardReason?: string; prewarmSkipReason?: AgentHostPrewarmSkipReason } {
+function prewarmedSessionTelemetry(context: IAgentProviderTurnTelemetryContext | undefined): Pick<IAgentProviderTurnTelemetryContext, 'usedPrewarmedSession' | 'prewarmedSessionDiscardReason' | 'prewarmSkipReason' | 'prewarmReadyAfterTurnStartMs' | 'prewarmReadyBeforeTurnStartMs' | 'prewarmLaunchCount' | 'prewarmWarmUpComplete'> {
 	return {
 		...(context?.usedPrewarmedSession ? { usedPrewarmedSession: true } : {}),
 		...(context?.prewarmedSessionDiscardReason !== undefined ? { prewarmedSessionDiscardReason: context.prewarmedSessionDiscardReason } : {}),
 		...(context?.prewarmSkipReason !== undefined ? { prewarmSkipReason: context.prewarmSkipReason } : {}),
+		...(context?.prewarmReadyAfterTurnStartMs !== undefined ? { prewarmReadyAfterTurnStartMs: context.prewarmReadyAfterTurnStartMs } : {}),
+		...(context?.prewarmReadyBeforeTurnStartMs !== undefined ? { prewarmReadyBeforeTurnStartMs: context.prewarmReadyBeforeTurnStartMs } : {}),
+		...(context?.prewarmLaunchCount !== undefined ? { prewarmLaunchCount: context.prewarmLaunchCount } : {}),
+		...(context?.prewarmWarmUpComplete !== undefined ? { prewarmWarmUpComplete: context.prewarmWarmUpComplete } : {}),
 	};
 }
 
@@ -1590,9 +1653,232 @@ export function toSubagentKindTelemetry(isSubagent: boolean, kind: AgentSubagent
 	return isSubagent ? { subagentKind: kind ?? 'task' } : {};
 }
 
+const INLINE_REASONING_TAGS = [
+	{ open: '<think>', close: '</think>' },
+	{ open: '<thinking>', close: '</thinking>' },
+	{ open: '<analysis>', close: '</analysis>' },
+] as const;
+
+interface IStructuredModelMessageText {
+	readonly role: 'assistant';
+	readonly content: string;
+	readonly reasoning_text?: string;
+}
+
+function parseFenceMarker(text: string, lineStart: number): { char: string; length: number; lineEnd: number } | undefined {
+	let i = lineStart;
+	while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+		i++;
+	}
+	const ch = text[i];
+	if (ch !== '`' && ch !== '~') {
+		return undefined;
+	}
+	let end = i;
+	while (end < text.length && text[end] === ch) {
+		end++;
+	}
+	const length = end - i;
+	if (length < 3) {
+		return undefined;
+	}
+	const nl = text.indexOf('\n', end);
+	const lineEnd = nl === -1 ? text.length : nl + 1;
+	return { char: ch, length, lineEnd };
+}
+
+function isClosingFenceLine(text: string, lineStart: number, fenceChar: string, fenceLength: number): number | undefined {
+	let i = lineStart;
+	while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+		i++;
+	}
+	if (text[i] !== fenceChar) {
+		return undefined;
+	}
+	let end = i;
+	while (end < text.length && text[end] === fenceChar) {
+		end++;
+	}
+	if (end - i < fenceLength) {
+		return undefined;
+	}
+	while (end < text.length && (text[end] === ' ' || text[end] === '\t' || text[end] === '\r')) {
+		end++;
+	}
+	if (end === text.length) {
+		return text.length;
+	}
+	return text[end] === '\n' ? end + 1 : undefined;
+}
+
+function extractInlineReasoning(text: string): { content: string; reasoningText: string | undefined } {
+	let pos = 0;
+	let chunkStart = 0;
+	let atLineStart = true;
+	let activeFence: { char: string; length: number } | undefined;
+	let foundTag = false;
+	let hasNonWhitespaceContent = false;
+	let nextThink = text.indexOf('<think', 0);
+	let nextAnalysis = text.indexOf('<analysis>', 0);
+	let nextNewline = text.indexOf('\n', 0);
+	const contentParts: string[] = [];
+	const reasoningParts: string[] = [];
+
+	while (pos < text.length) {
+		if (atLineStart) {
+			if (activeFence) {
+				const closedEnd = isClosingFenceLine(text, pos, activeFence.char, activeFence.length);
+				if (closedEnd !== undefined) {
+					activeFence = undefined;
+					pos = closedEnd;
+					atLineStart = true;
+					continue;
+				}
+				if (nextNewline !== -1 && nextNewline < pos) {
+					nextNewline = text.indexOf('\n', pos);
+				}
+				if (nextNewline === -1) {
+					break;
+				}
+				pos = nextNewline + 1;
+				atLineStart = true;
+				continue;
+			}
+			const fence = parseFenceMarker(text, pos);
+			if (fence) {
+				activeFence = { char: fence.char, length: fence.length };
+				pos = fence.lineEnd;
+				atLineStart = true;
+				continue;
+			}
+		}
+
+		if (nextThink !== -1 && nextThink < pos) {
+			nextThink = text.indexOf('<think', pos);
+		}
+		if (nextAnalysis !== -1 && nextAnalysis < pos) {
+			nextAnalysis = text.indexOf('<analysis>', pos);
+		}
+		const nextTag = nextThink === -1
+			? nextAnalysis
+			: nextAnalysis === -1
+				? nextThink
+				: Math.min(nextThink, nextAnalysis);
+		if (nextTag === -1) {
+			break;
+		}
+		if (nextNewline !== -1 && nextNewline < pos) {
+			nextNewline = text.indexOf('\n', pos);
+		}
+		if (nextNewline !== -1 && nextNewline < nextTag) {
+			pos = nextNewline + 1;
+			atLineStart = true;
+			continue;
+		}
+
+		const matchedTag = INLINE_REASONING_TAGS.find(tag => text.startsWith(tag.open, nextTag));
+		if (!matchedTag) {
+			pos = nextTag + 1;
+			atLineStart = false;
+			continue;
+		}
+
+		foundTag = true;
+		const before = text.slice(chunkStart, nextTag);
+		if (before.length > 0 && (hasNonWhitespaceContent || before.trim().length > 0)) {
+			contentParts.push(before);
+			hasNonWhitespaceContent = true;
+		}
+
+		const innerStart = nextTag + matchedTag.open.length;
+		const closeIdx = text.indexOf(matchedTag.close, innerStart);
+		if (closeIdx === -1) {
+			const inner = text.slice(innerStart).trim();
+			if (inner) {
+				reasoningParts.push(inner);
+			}
+			chunkStart = text.length;
+			pos = text.length;
+			break;
+		}
+
+		const inner = text.slice(innerStart, closeIdx).trim();
+		if (inner) {
+			reasoningParts.push(inner);
+		}
+		let afterClose = closeIdx + matchedTag.close.length;
+		if (contentParts.length === 0) {
+			let scan = afterClose;
+			let lastNewlineEnd = -1;
+			while (scan < text.length && (text[scan] === ' ' || text[scan] === '\t' || text[scan] === '\r' || text[scan] === '\n')) {
+				if (text[scan] === '\n') {
+					lastNewlineEnd = scan + 1;
+				}
+				scan++;
+			}
+			// Preserve leading indentation when a newline separates the closing tag from the
+			// answer so indented fenced code blocks retain both indentation and line-start state.
+			afterClose = lastNewlineEnd !== -1 ? lastNewlineEnd : scan;
+		}
+		chunkStart = afterClose;
+		pos = afterClose;
+		atLineStart = contentParts.length === 0 || pos === 0 || text[pos - 1] === '\n';
+	}
+
+	if (!foundTag) {
+		return { content: text, reasoningText: undefined };
+	}
+	if (chunkStart < text.length) {
+		contentParts.push(text.slice(chunkStart));
+	}
+	return {
+		content: contentParts.join(''),
+		reasoningText: reasoningParts.length > 0 ? reasoningParts.join('\n\n') : undefined,
+	};
+}
+
+/**
+ * Formats assistant text for restricted `conversation.messageText` telemetry into a
+ * structured `{ role, content, reasoning_text? }` JSON payload.
+ *
+ * Uses a native substring scan fast path so messages without inline reasoning tags skip
+ * line/fence parsing. Both closed and unclosed `<think>`, `<thinking>`, and `<analysis>`
+ * blocks outside fenced code blocks are extracted into `reasoning_text` in linear time.
+ */
+export function formatModelMessageTextForTelemetry(content: string, wireReasoningText?: string): string {
+	const trimmedWireReasoning = wireReasoningText?.trim();
+	if (content.indexOf('<think') === -1 && content.indexOf('<analysis>') === -1) {
+		const payload: IStructuredModelMessageText = trimmedWireReasoning
+			? { role: 'assistant', content, reasoning_text: trimmedWireReasoning }
+			: { role: 'assistant', content };
+		return JSON.stringify(payload);
+	}
+
+	const extracted = extractInlineReasoning(content);
+	const reasoningParts: string[] = [];
+	if (trimmedWireReasoning) {
+		reasoningParts.push(trimmedWireReasoning);
+	}
+	if (extracted.reasoningText) {
+		reasoningParts.push(extracted.reasoningText);
+	}
+	const reasoningText = reasoningParts.length > 0 ? reasoningParts.join('\n\n') : undefined;
+	const payload: IStructuredModelMessageText = reasoningText
+		? { role: 'assistant', content: extracted.content, reasoning_text: reasoningText }
+		: { role: 'assistant', content: extracted.content };
+	return JSON.stringify(payload);
+}
+
 export class AgentHostTelemetryReporter {
 
 	declare readonly _serviceBrand: undefined;
+	private _scopedChatTelemetry?: ScopedChatTelemetry;
+
+	static forScopedChat(telemetryService: ITelemetryService, resolveContext: ScopedChatTelemetry): AgentHostTelemetryReporter {
+		const reporter = new AgentHostTelemetryReporter(telemetryService);
+		reporter._scopedChatTelemetry = resolveContext;
+		return reporter;
+	}
 
 	constructor(
 		@ITelemetryService private readonly _telemetryService: ITelemetryService,
@@ -1603,6 +1889,26 @@ export class AgentHostTelemetryReporter {
 	private get _restricted(): IAgentHostRestrictedTelemetry | undefined {
 		const ts = this._telemetryService as Partial<IAgentHostRestrictedTelemetry>;
 		return typeof ts.sendEnhancedGHTelemetryEvent === 'function' ? ts as IAgentHostRestrictedTelemetry : undefined;
+	}
+
+	private async _sendRestrictedChatEvent(sender: IAgentHostRestrictedTelemetry, eventName: string, properties: TelemetryProps, measurements?: TelemetryMeasurements, internalEventName?: string): Promise<void> {
+		if (this._scopedChatTelemetry) {
+			if (this._telemetryService.telemetryLevel < TelemetryLevel.USAGE) {
+				return;
+			}
+			const context = await this._scopedChatTelemetry();
+			if (context?.restrictedTelemetryEnabled) {
+				sender.sendEnhancedGHTelemetryEventForContext(context, eventName, properties, measurements);
+			}
+			if (internalEventName && context?.isInternal) {
+				sender.sendInternalMSFTTelemetryEventForContext(context, internalEventName, properties, measurements);
+			}
+		} else {
+			sender.sendEnhancedGHTelemetryEvent(eventName, properties, measurements);
+			if (internalEventName) {
+				sender.sendInternalMSFTTelemetryEvent(internalEventName, properties, measurements);
+			}
+		}
 	}
 
 	private _copilotTelemetryContext(provider: string): IAgentHostCopilotSkuTelemetry {
@@ -1734,7 +2040,7 @@ export class AgentHostTelemetryReporter {
 		if (!restricted || !clientRequestId || tools.length === 0) {
 			return;
 		}
-		restricted.sendEnhancedGHTelemetryEvent('request.options.tools', await multiplexProperties({
+		await this._sendRestrictedChatEvent(restricted, 'request.options.tools', await multiplexProperties({
 			headerRequestId: clientRequestId,
 			...(sdkSessionId ? { sdkSessionId } : {}),
 			conversationId: AgentSession.id(session),
@@ -1772,26 +2078,30 @@ export class AgentHostTelemetryReporter {
 			messageText: content,
 		});
 		const measurements = { messageCharLen: content.length };
-		restricted.sendEnhancedGHTelemetryEvent('conversation.messageText', properties, measurements);
-		restricted.sendInternalMSFTTelemetryEvent('conversation.messageText', properties, measurements);
+		await this._sendRestrictedChatEvent(restricted, 'conversation.messageText', properties, measurements, 'conversation.messageText');
 	}
 
 	/**
 	 * The model-message counterpart to {@link userMessageText}. Emitted when an `assistant.message`
-	 * arrives (the agent host's per-model-call boundary), carrying the assistant's response text.
-	 * `headerRequestId` is filled with the model call's client-minted `x-request-id`, matching the
-	 * extension. VS Code-only enrichment dims (code-block languages/counts) are not reconstructed here.
+	 * arrives (the agent host's per-model-call boundary), carrying the assistant's structured
+	 * `{ role, content, reasoning_text? }` JSON payload. `headerRequestId` is filled with the
+	 * model call's client-minted `x-request-id`, matching the extension. VS Code-only enrichment
+	 * dims (code-block languages/counts) are not reconstructed here.
 	 *
 	 * @param session Session URI string; its id becomes `conversationId`.
-	 * @param content The assistant's response text. No-ops when empty.
+	 * @param content The assistant's response text. No-ops when both `content` and `reasoningText` are empty.
 	 * @param turnIndex The 0-based ordinal of the turn this message belongs to, matching the extension's numeric `turnIndex` (`conversation.turns.length`). CTS parses `turn_index` as an integer, so a numeric ordinal is required here.
 	 * @param clientRequestId The model call's client-minted `x-request-id`, mapped to `headerRequestId`.
+	 * @param sdkSessionId The SDK session id, when known.
+	 * @param reasoningText Optional structured wire reasoning text from `assistant.message`.
 	 */
-	async modelMessageText(session: string, chat: string, clientType: AgentHostClientType, content: string, turnIndex: number, clientRequestId: string | undefined, sdkSessionId?: string): Promise<void> {
+	async modelMessageText(session: string, chat: string, clientType: AgentHostClientType, content: string, turnIndex: number, clientRequestId: string | undefined, sdkSessionId?: string, reasoningText?: string): Promise<void> {
 		const restricted = this._restricted;
-		if (!restricted || !content) {
+		if (!restricted || (!this._scopedChatTelemetry && restricted.isRestrictedTelemetryActive === false) || (!content && !reasoningText)) {
 			return;
 		}
+		await Promise.resolve();
+		const messageText = formatModelMessageTextForTelemetry(content, reasoningText);
 		const properties = await multiplexProperties({
 			source: 'model',
 			...(sdkSessionId ? { sdkSessionId } : {}),
@@ -1800,11 +2110,10 @@ export class AgentHostTelemetryReporter {
 			initiatorClientType: clientType,
 			turnIndex: String(turnIndex),
 			...(clientRequestId ? { headerRequestId: clientRequestId } : {}),
-			messageText: content,
+			messageText,
 		});
 		const measurements = { messageCharLen: content.length };
-		restricted.sendEnhancedGHTelemetryEvent('conversation.messageText', properties, measurements);
-		restricted.sendInternalMSFTTelemetryEvent('conversation.messageText', properties, measurements);
+		await this._sendRestrictedChatEvent(restricted, 'conversation.messageText', properties, measurements, 'conversation.messageText');
 	}
 
 	/**
@@ -1817,7 +2126,17 @@ export class AgentHostTelemetryReporter {
 		const session = report.owner;
 		const conversationId = AgentSession.id(session);
 		const chatSessionId = getTelemetryChatSessionId(report.chat);
-		const toolCounts = JSON.stringify(report.toolCounts);
+		// `availableTools` lists the client tools the session offered, so their counted calls are client-contributed.
+		const clientToolNames = new Set(report.availableTools);
+		const bundledMcpToolNames = new Set(report.bundledMcpToolNames);
+		const countTools = (normalize: (toolName: string) => string) => {
+			const counts = new Map<string, number>();
+			for (const [toolName, count] of Object.entries(report.toolCounts)) {
+				const normalized = normalize(toolName);
+				counts.set(normalized, (counts.get(normalized) ?? 0) + count);
+			}
+			return JSON.stringify(Object.fromEntries(counts));
+		};
 		this._telemetryService.publicLog2<IAgentHostToolCallDetailsEvent, IAgentHostToolCallDetailsClassification>('toolCallDetails', {
 			...toInitiatorTelemetry(report.clientContext),
 			...toCopilotTelemetryData(report.telemetryContext),
@@ -1828,7 +2147,9 @@ export class AgentHostTelemetryReporter {
 			conversationId,
 			requestId: report.turnId,
 			responseType: report.responseType,
-			toolCounts,
+			toolCounts: countTools(toolName => bundledMcpToolNames.has(toolName)
+				? toTelemetryToolId(toolName, 'mcp', 'builtin')
+				: toTelemetryToolId(toolName, clientToolNames.has(toolName) ? 'client' : undefined)),
 			model: report.model,
 			numRequests: report.numRequests,
 			turnIndex: report.turnIndex,
@@ -1853,8 +2174,8 @@ export class AgentHostTelemetryReporter {
 			...toCopilotTelemetryData(report.telemetryContext),
 			responseType: report.responseType,
 			...(report.model ? { model: report.model } : {}),
-			toolCounts,
-			availableTools: JSON.stringify(report.availableTools),
+			toolCounts: countTools(redactMcpRoutingProxyToolName),
+			availableTools: JSON.stringify(report.availableTools.map(redactMcpRoutingProxyToolName)),
 		});
 		const measurements = {
 			numRequests: report.numRequests,
@@ -1866,8 +2187,7 @@ export class AgentHostTelemetryReporter {
 			parallelToolCallRounds: report.parallelToolCallRounds,
 			parallelToolCallsTotal: report.parallelToolCallsTotal,
 		};
-		restricted.sendEnhancedGHTelemetryEvent('toolCallDetailsExternal', properties, measurements);
-		restricted.sendInternalMSFTTelemetryEvent('toolCallDetailsInternal', properties, measurements);
+		await this._sendRestrictedChatEvent(restricted, 'toolCallDetailsExternal', properties, measurements, 'toolCallDetailsInternal');
 	}
 
 	/** Emits the workbench-compatible tool-approval telemetry from the agent host on the standard telemetry channel. */
@@ -1882,7 +2202,7 @@ export class AgentHostTelemetryReporter {
 			isSubagentSession: isSubagentSession(session),
 			chatSessionId: agentSessionId,
 			requestId: report.turnId,
-			toolId: report.toolId,
+			toolId: toTelemetryToolId(report.toolId, report.toolSourceKind, report.mcpSourceKind),
 			toolExtensionId: undefined,
 			toolSourceKind: report.toolSourceKind,
 			confirmKind: report.confirmKind,
@@ -1899,7 +2219,7 @@ export class AgentHostTelemetryReporter {
 	}
 
 	/** Emits the extension's restricted `automode.routerDecisionRestricted` event from authoritative SDK fields. */
-	autoModeRouterDecision(report: IAgentHostAutoModeRouterDecisionReport): void {
+	async autoModeRouterDecision(report: IAgentHostAutoModeRouterDecisionReport): Promise<void> {
 		const restricted = this._restricted;
 		if (!restricted) {
 			return;
@@ -1937,7 +2257,7 @@ export class AgentHostTelemetryReporter {
 			...(categoryScores.needs_reasoning !== undefined ? { scoreNeedsReasoning: categoryScores.needs_reasoning } : {}),
 			...(categoryScores.no_reasoning !== undefined ? { scoreNoReasoning: categoryScores.no_reasoning } : {}),
 		};
-		restricted.sendEnhancedGHTelemetryEvent('automode.routerDecisionRestricted', properties, measurements);
+		await this._sendRestrictedChatEvent(restricted, 'automode.routerDecisionRestricted', properties, measurements);
 	}
 
 	/**
@@ -1952,7 +2272,7 @@ export class AgentHostTelemetryReporter {
 	 *
 	 * @param report The invoked skill's metadata (from the SDK `skill.invoked` payload).
 	 */
-	skillContentRead(report: IAgentHostSkillContentReadReport): void {
+	async skillContentRead(report: IAgentHostSkillContentReadReport): Promise<void> {
 		const restricted = this._restricted;
 		if (!restricted || !report.name) {
 			return;
@@ -1979,13 +2299,13 @@ export class AgentHostTelemetryReporter {
 			skillStorage,
 			skillContentHash: contentHash,
 		});
-		restricted.sendEnhancedGHTelemetryEvent('skillContentRead', plaintextProps);
-		restricted.sendInternalMSFTTelemetryEvent('skillContentRead', plaintextProps);
+		await this._sendRestrictedChatEvent(restricted, 'skillContentRead', plaintextProps, undefined, 'skillContentRead');
 	}
 
 	/**
-	 * Records what triggered a skill invocation. Skill identity (hashed name, plugin) stays on the
-	 * forwarded runtime `copilotSdk/skill_invoked`; join the two on `sdkEventId` = `event_id`.
+	 * Records what triggered a skill invocation and where the skill came from. Only built-in skills are
+	 * named; other skills keep their hashed identity on the forwarded runtime `copilotSdk/skill_invoked`;
+	 * join the two on `sdkEventId` = `event_id`.
 	 */
 	skillInvoked(report: IAgentHostSkillInvokedReport): void {
 		const agentSessionId = AgentSession.id(report.owner);
@@ -1999,6 +2319,9 @@ export class AgentHostTelemetryReporter {
 			sdkEventId: report.sdkEventId,
 			trigger: report.trigger !== undefined && skillInvocationTriggers.has(report.trigger) ? report.trigger : 'unknown',
 			isSubagentInvocation: report.isSubagentInvocation,
+			skillSource: report.skillSource,
+			skillOrigin: report.skillOrigin,
+			skillName: report.skillName,
 		});
 	}
 
@@ -2035,6 +2358,10 @@ export class AgentHostTelemetryReporter {
 		]);
 		restricted.sendEnhancedGHTelemetryEventForContext(context, 'request.repoInfo', enhancedProperties, measurements);
 		restricted.sendInternalMSFTTelemetryEventForContext(context, 'request.repoInfo', internalMultiplexedProperties, measurements);
+	}
+
+	modelCallUsageCounted(report: ModelCallUsageCountedEvent): void {
+		this._telemetryService.publicLog2<ModelCallUsageCountedEvent, ModelCallUsageCountedClassification>('agentHost.modelCallUsageCounted', report);
 	}
 
 	requestTokenUsage(report: { clientContext: IAgentHostClientTelemetryContext; telemetryContext?: IAgentTelemetryContext; provider: string; session: string; owner: string; requestId: string; parentTurnId?: string; parentToolCallId?: string; subagentKind?: AgentSubagentKind; selectedModel?: string; selectedModelTelemetryKind?: AgentHostModelTelemetryKind; modelTelemetryKind?: AgentHostModelTelemetryKind; result: AgentHostTurnResult; summary: IAgentTokenUsageSummary }): void {
@@ -2105,6 +2432,7 @@ export class AgentHostTelemetryReporter {
 				steeredFromTurn: report.turnInteraction.steeredFromTurn,
 				interactionIds: JSON.stringify(report.turnInteraction.interactionIds),
 				interactionIdsTruncated: report.turnInteraction.interactionIdsTruncated,
+				...(report.turnInteraction.steeringDelivery ? { steeringDelivery: report.turnInteraction.steeringDelivery } : {}),
 			} : {}),
 			...toInitiatorTelemetry(report.clientContext),
 			...toCopilotTelemetryData(report.telemetryContext),
@@ -2232,7 +2560,7 @@ export class AgentHostTelemetryReporter {
 			} : {}),
 			initiatorClientConnectionState: report.initiatorClientConnectionState,
 			blockedOn: report.blockedOn,
-			toolId: report.toolId,
+			toolId: report.toolId === undefined ? undefined : toTelemetryToolId(report.toolId, report.toolSourceKind, report.mcpSourceKind),
 			toolSourceKind: report.toolSourceKind,
 			inFlightToolCallCount: report.inFlightToolCallCount,
 			quietTimeMs: report.quietTimeMs,
@@ -2328,12 +2656,13 @@ export class AgentHostTelemetryReporter {
 		// by their chat-channel URI, so normalize it back to the session URI.
 		const session = report.owner;
 		const isSubagent = report.subagentKind !== undefined || isSubagentSession(session);
+		const toolId = toTelemetryToolId(report.toolId, report.toolSourceKind, report.mcpSourceKind);
 		this._telemetryService.publicLog2<IAgentHostLanguageModelToolInvokedEvent, IAgentHostLanguageModelToolInvokedClassification>('languageModelToolInvoked', {
 			...toInitiatorTelemetry(report.clientContext),
 			...toCopilotTelemetryData(report.telemetryContext),
 			result: report.result,
 			chatSessionId: session,
-			toolId: report.toolId,
+			toolId,
 			toolExtensionId: undefined,
 			toolSourceKind: report.toolSourceKind,
 			...(report.mcpSourceKind ? { mcpSourceKind: report.mcpSourceKind } : {}),
@@ -2352,7 +2681,7 @@ export class AgentHostTelemetryReporter {
 			chatSessionId: getTelemetryChatSessionId(report.session),
 			isSubagentSession: isSubagent,
 			...toSubagentKindTelemetry(isSubagent, report.subagentKind),
-			toolId: report.toolId,
+			toolId,
 			toolExtensionId: undefined,
 			toolSourceKind: report.toolSourceKind,
 			...(report.mcpSourceKind ? { mcpSourceKind: report.mcpSourceKind } : {}),
@@ -2400,7 +2729,7 @@ export class AgentHostTelemetryReporter {
 			...toSubagentKindTelemetry(isSubagent, report.subagentKind),
 			blockerKind: report.blockerKind,
 			toolCallId: report.toolCallId,
-			toolId: report.toolId,
+			toolId: toTelemetryToolId(report.toolId, report.toolSourceKind, report.mcpSourceKind),
 			toolSourceKind: report.toolSourceKind,
 			executorClientConnectionState: report.executorClientConnectionState,
 			stalledTimeMs: report.stalledTimeMs,
@@ -2419,7 +2748,7 @@ export class AgentHostTelemetryReporter {
 			...toSubagentKindTelemetry(isSubagent, report.subagentKind),
 			blockerKind: report.blockerKind,
 			toolCallId: report.toolCallId,
-			toolId: report.toolId,
+			toolId: toTelemetryToolId(report.toolId, report.toolSourceKind, report.mcpSourceKind),
 			toolSourceKind: report.toolSourceKind,
 			executorClientConnectionState: report.executorClientConnectionState,
 			result: report.result,
