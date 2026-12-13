@@ -68,7 +68,9 @@ export class DesktopMainEditorPart extends MainEditorPart {
 				headerLayout: Menus.SessionsEditorHeaderLayout,
 				editorActions: Menus.SessionsEditorTitle,
 				tabsBarContext: AgentsWindowMenus.SessionsEditorTabsBarContext,
-				tabsBarAddTab: AgentsWindowMenus.SessionsEditorTabsBarAddTab
+				tabsBarAddTab: AgentsWindowMenus.SessionsEditorTabsBarAddTab,
+				// The Agents window keeps a plain add-tab menu
+				tabsBarAddTabRecentFirst: false
 			},
 			showHeader: true,
 			useModernUITabs: true,
@@ -286,11 +288,11 @@ export class DesktopMainEditorPart extends MainEditorPart {
 		return this.assertGroupView(location);
 	}
 
-	override applyLayout(layout: EditorGroupLayout): void {
+	override applyLayout(layout: EditorGroupLayout): boolean {
 		if (countEditorGroups(layout.groups) > 1) {
-			return;
+			return false;
 		}
-		super.applyLayout(layout);
+		return super.applyLayout(layout);
 	}
 
 	override createEditorDropTarget(container: unknown, delegate: IEditorDropTargetDelegate): IDisposable {

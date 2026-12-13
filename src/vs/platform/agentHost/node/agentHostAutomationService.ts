@@ -18,7 +18,7 @@ import { IFileService } from '../../files/common/files.js';
 import { INativeEnvironmentService } from '../../environment/common/environment.js';
 import { IAgentPluginManager } from '../common/agentPluginManager.js';
 import { AgentHostAutomationCustomizations } from './agentHostAutomationCustomizations.js';
-import { getAutomationTelemetryIsolation, getAutomationTelemetryMode, getAutomationTelemetryPermissionLevel, getAutomationTelemetryProvider, logAutomationCreated, logAutomationUpdated, logAutomationDeleted, logAutomationRunCreated, logAutomationRunCompleted, logAutomationRunStarted, type AutomationRunOutcome, type IAutomationConfigurationTelemetry, type IAutomationDefinitionTelemetry, type IAutomationRunTelemetry } from './agentHostAutomationTelemetry.js';
+import { getAutomationTelemetryIsolation, getAutomationTelemetryMode, getAutomationTelemetryPermissionLevel, getAutomationTelemetryProvider, getScheduleKind, logAutomationCreated, logAutomationUpdated, logAutomationDeleted, logAutomationRunCreated, logAutomationRunCompleted, logAutomationRunStarted, type AutomationRunOutcome, type IAutomationConfigurationTelemetry, type IAutomationDefinitionTelemetry, type IAutomationRunTelemetry } from './agentHostAutomationTelemetry.js';
 import { toTelemetryModel } from './agentHostTelemetryReporter.js';
 import { ITelemetryService } from '../../telemetry/common/telemetry.js';
 import { AgentSession } from '../common/agent.js';
@@ -34,8 +34,9 @@ import { MessageKind, PendingMessageKind } from '../common/state/protocol/channe
 import { IAgentHostStateManager, type AgentHostStateManager } from './agentHostStateManager.js';
 import { IAgentHostChatOwnershipService } from './agentHostChatOwnershipService.js';
 import { IAgentHostStorageService } from './agentHostStorageService.js';
+import { getAgentHostNextWake, type IAgentHostNextWakePublisher } from './agentHostNextWake.js';
 import { nextAutomationCronOccurrence, validateAutomationCron } from '../common/automationCron.js';
-import { AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY, migrateLegacyAutomationSessionConfig } from '../common/automationConfig.js';
+import { AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY, AGENT_HOST_AUTOMATIONS_RUN_IN_BACKGROUND_CONFIG_KEY, migrateLegacyAutomationSessionConfig } from '../common/automationConfig.js';
 import { validateAutomationRunAt, validateDurableAutomationMessage } from '../common/automationRequest.js';
 import { IAgentHostProviderService } from './agentHostProviderService.js';
 import { getModelTelemetryContext } from './agentHostTurnTelemetryContext.js';
@@ -145,6 +146,7 @@ export interface IAgentHostAutomationService {
 	fetchAutomationRuns(params: FetchAutomationRunsParams): Promise<FetchAutomationRunsResult>;
 	handleConfigurationChanged(): Promise<void>;
 	handleAgentsChanged(): void;
+	whenIdle(): Promise<void>;
 }
 
 /**
@@ -154,7 +156,16 @@ export interface IAgentHostAutomationService {
 export class AgentHostAutomationService extends Disposable implements IAgentHostAutomationService {
 	declare readonly _serviceBrand: undefined;
 
-	private _catalog: AutomationState | undefined;
+	private _catalogValue: AutomationState | undefined;
+	/** Whether startup finished, so the in-memory catalog, not the previous process's file, decides the next wake. */
+	private _nextWakeReady = false;
+	private get _catalog(): AutomationState | undefined {
+		return this._catalogValue;
+	}
+	private set _catalog(catalog: AutomationState | undefined) {
+		this._catalogValue = catalog;
+		this._publishNextWake();
+	}
 	private _runs = new Map<string, AutomationRunState>();
 	private _runProviders = new Map<string, string>();
 	private _manualRunRequests = new Map<string, IStoredManualRunRequest>();
@@ -191,6 +202,7 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 
 	constructor(
 		private readonly _execution: IAgentHostAutomationExecution,
+		private readonly _nextWake: IAgentHostNextWakePublisher | undefined,
 		@IAgentHostStateManager private readonly _stateManager: AgentHostStateManager,
 		@IAgentHostChatOwnershipService private readonly _chatOwnership: IAgentHostChatOwnershipService,
 		@IAgentHostStorageService private readonly _storageService: IAgentHostStorageService,
@@ -273,6 +285,16 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 		}
 	}
 
+	/** Drains catalog mutations and the wake writes they publish. */
+	async whenIdle(): Promise<void> {
+		let mutationTail: Promise<void>;
+		do {
+			mutationTail = this._mutationTail;
+			await mutationTail;
+			await this._nextWake?.whenIdle();
+		} while (mutationTail !== this._mutationTail);
+	}
+
 	get isAvailable(): boolean {
 		return this._catalog !== undefined;
 	}
@@ -310,6 +332,7 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 	}
 
 	async handleConfigurationChanged(): Promise<void> {
+		this._publishNextWake();
 		return this._enqueueMutation(async () => {
 			const catalog = this._requireCatalog();
 			const nextCatalog: AutomationState = {
@@ -902,6 +925,18 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 		return this._stateManager.rootState.config?.values[AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY] === true;
 	}
 
+	/**
+	 * Publishes the earliest due scheduled work so a supervisor can restart this host after it retires without clients.
+	 * Runs on every catalog change and schedule recomputation, including consumption of one-time Automations.
+	 */
+	private _publishNextWake(): void {
+		const enabled = this._isAutomationsEnabled() && this._stateManager.rootState.config?.values[AGENT_HOST_AUTOMATIONS_RUN_IN_BACKGROUND_CONFIG_KEY] === true;
+		if (!enabled || (this._nextWakeReady && this._catalog)) {
+			this._nextWake?.publish(getAgentHostNextWake(this._catalog, enabled, Date.now(), this._logService,
+				automation => !this._systemWake.isReadyForScheduledWork.get() || !this._isExecutionAvailable(automation)));
+		}
+	}
+
 	private _withInitialScheduleState(automation: AutomationEntry, now: Date): AutomationEntry {
 		const cursors: Record<string, string> = {};
 		if (automation.definition.enabled) {
@@ -923,7 +958,9 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 	private _scheduleNext(): void {
 		this._executionAvailabilityWatcher.clear();
 		this._scheduleTimer.clear();
+		this._nextWakeReady = true;
 		if (!this._catalog || !this._isAutomationsEnabled()) {
+			this._publishNextWake();
 			return;
 		}
 		const catalog = this._catalog;
@@ -935,6 +972,7 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 			}
 			// Scheduled work waits until the machine is fully awake and reconnected; manual runs are never held.
 			const readyForScheduledWork = this._systemWake.isReadyForScheduledWork.read(reader);
+			this._publishNextWake();
 			this._startPendingRuns(available, readyForScheduledWork);
 			if (!readyForScheduledWork) {
 				return;
@@ -1765,17 +1803,19 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 			...this._configurationTelemetry(automation.definition.session),
 			automationId: automation.resource,
 			enabled: automation.definition.enabled,
-			scheduleKind: automation.definition.triggers.length === 0 ? 'manual' : 'scheduled',
+			scheduleKind: getScheduleKind(automation.definition),
 		};
 	}
 
 	private _runTelemetry(run: AutomationRunState): IAutomationRunTelemetry {
 		const session = run.primarySession;
 		const snapshotProvider = this._runProviders.get(run.resource);
+		const automation = this._catalog?.entries.find(candidate => candidate.resource === run.automation);
 		return {
 			automationId: run.automation,
 			runId: AgentSession.id(run.resource),
 			trigger: run.origin.kind === AutomationRunOriginKind.Manual ? 'manual' : run.origin.catchUp ? 'catch_up' : run.origin.scheduledFor ? 'schedule' : 'event',
+			scheduleKind: automation ? getScheduleKind(automation.definition) : undefined,
 			runCreatedAt: run.lifecycle.createdAt,
 			provider: session ? getAutomationTelemetryProvider(snapshotProvider ?? this._stateManager.getSessionSummary(session)?.provider) : 'default',
 			agentSessionId: session ? AgentSession.id(session) : undefined,
