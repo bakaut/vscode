@@ -130,6 +130,8 @@ sudo unshare --net -- bash -c '
   trap "kill $pid 2>/dev/null || true" EXIT
   for i in $(seq 1 150); do
     if test -s "$CODE_OFFLINE_SMOKE_MARKER"; then exit 0; fi
+    helm_diag="${CODE_OFFLINE_SMOKE_MARKER%/*}/helm-diagnostic.json"
+    if test -s "$helm_diag" && grep -q "\"error\":" "$helm_diag"; then cat "$helm_diag"; exit 1; fi
     if ! kill -0 "$pid" 2>/dev/null; then echo "Desktop exited before activation"; exit 1; fi
     sleep 1
   done

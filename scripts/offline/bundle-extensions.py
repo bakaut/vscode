@@ -157,6 +157,13 @@ def helm_client_profile(target):
     client.write_text(js[:left] + replacement + js[right:], encoding='utf-8')
     manifest = target / 'package.json'
     data = json.loads(manifest.read_text(encoding='utf-8'))
+    # Kubernetes contributes the Helm language/grammar statically. The pinned
+    # Helm client only uses VS Code APIs and does not call Kubernetes exports.
+    # A hard activation dependency makes offline completion wait for tools
+    # (or fail) even though grammar registration does not require activation.
+    required(data.get('extensionDependencies') == [KUBE_ID], 'Unexpected upstream Helm dependencies')
+    required(KUBE_ID not in js and 'extensions.getExtension' not in js, 'Helm client may need Kubernetes at runtime')
+    del data['extensionDependencies']
     settings = data['contributes']['configuration']['properties']
     settings['helm-ls.path']['description'] = (
         'Optional path to a local helm_ls binary. Code Offline uses the bundled binary by default.'
@@ -192,9 +199,15 @@ def check_installation(app, platform, entries, helm):
         required(actual.lower() == entry['id'].lower(), 'Unexpected bundled identity: ' + entry['id'])
         required(manifest.get('version') == entry['version'], 'Bundled version mismatch: ' + entry['id'])
         if entry['id'].lower() == HELM_ID:
-            required(manifest.get('extensionDependencies') == [KUBE_ID], 'Unexpected Helm VSIX dependencies')
+            required(not manifest.get('extensionDependencies'), 'Helm activation must be independent of Kubernetes Tools')
         if entry['id'].lower() == KUBE_ID:
             required(manifest.get('extensionDependencies') == ['redhat.vscode-yaml'], 'Unexpected Kubernetes VSIX dependencies')
+            contributes = manifest['contributes']
+            expected = '**/templates/*.yaml'
+            required(any(x.get('id') == 'helm' and expected in x.get('filenamePatterns', [])
+                         for x in contributes.get('languages', [])), 'Missing static Helm language registration')
+            required(any(x.get('language') == 'helm' and (path.parent / x['path']).is_file()
+                         for x in contributes.get('grammars', [])), 'Missing static Helm grammar')
         count += 1
     target = ext_dir / HELM_ID
     server = target / 'bin/helm_ls'

@@ -114,6 +114,8 @@ unset NODE_OPTIONS
 pid=$!
 for i in $(seq 1 150); do
   if [[ -s "$CODE_OFFLINE_SMOKE_MARKER" ]]; then break; fi
+  helm_diag="${CODE_OFFLINE_SMOKE_MARKER%/*}/helm-diagnostic.json"
+  if test -s "$helm_diag" && grep -q "\"error\":" "$helm_diag"; then cat "$helm_diag"; exit 1; fi
   if ! kill -0 "$pid" 2>/dev/null; then echo 'Desktop exited before activation'; exit 1; fi
   sleep 1
 done
