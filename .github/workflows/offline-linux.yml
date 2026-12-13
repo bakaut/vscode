@@ -206,10 +206,38 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 3
+  yandex-s3-auth:
+    name: Verify Yandex Object Storage credentials
+    if: github.repository == 'bakaut/vscode' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/offline/first-linux-build')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check signed list under this run's destination
+        shell: bash
+        env:
+          BUCKET: ${{ secrets.S3 }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.ACCESS }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SECRET }}
+          AWS_DEFAULT_REGION: ru-central1
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_PAGER: ''
+        run: |
+          set -euo pipefail
+          : "${BUCKET:?Missing S3 secret}"
+          : "${AWS_ACCESS_KEY_ID:?Missing ACCESS secret}"
+          : "${AWS_SECRET_ACCESS_KEY:?Missing SECRET secret}"
+          version=$(node -p 'require("./package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          prefix="code-offline/$version/$GITHUB_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          aws --endpoint-url https://storage.yandexcloud.net s3api list-objects-v2 \
+            --bucket "$BUCKET" --prefix "$prefix/" --max-keys 1 --no-paginate >/dev/null
   publish-s3:
     name: Publish and verify Yandex Object Storage
     if: github.repository == 'bakaut/vscode' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/offline/first-linux-build')
-    needs: [linux-amd64, macos]
+    needs: [linux-amd64, macos, yandex-s3-auth]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -250,6 +278,9 @@ jobs:
           AWS_DEFAULT_REGION: ru-central1
           AWS_EC2_METADATA_DISABLED: 'true'
           AWS_PAGER: ''
+          # Avoid AWS-specific optional checksum transport; the job still verifies SHA-256 after download.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           set -euo pipefail
           : "${BUCKET:?Missing S3 secret}"
