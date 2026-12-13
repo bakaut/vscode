@@ -46,7 +46,7 @@ export const offlineDebAmd64Deps: readonly string[] = [
 	'xdg-utils (>= 1.0.2)'
 ];
 
-/* RPM ABI baseline measured on Ubuntu 24.04 in Actions run 44484650413.
+/* RPM ABI baseline measured on Ubuntu 24.04 in Actions run 49140795717 (VS Code 1.150.0).
  * Native modules require GLIBC 2.38 and GLIBCXX 3.4.31; do not claim older distro compatibility.
  */
 export const offlineRpmX64Deps: readonly string[] = [
@@ -54,6 +54,7 @@ export const offlineRpmX64Deps: readonly string[] = [
 	'ld-linux-x86-64.so.2()(64bit)',
 	'ld-linux-x86-64.so.2(GLIBC_2.2.5)(64bit)',
 	'ld-linux-x86-64.so.2(GLIBC_2.3)(64bit)',
+	'libX11-xcb.so.1()(64bit)',
 	'libX11.so.6()(64bit)',
 	'libXcomposite.so.1()(64bit)',
 	'libXdamage.so.1()(64bit)',
