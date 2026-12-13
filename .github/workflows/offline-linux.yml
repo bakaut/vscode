@@ -3,13 +3,13 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, offline/first-linux-build]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: offline-linux-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   linux-amd64:
     runs-on: ubuntu-24.04
@@ -108,7 +108,7 @@ jobs:
           archive: false
           if-no-files-found: error
       - name: Stage Linux distribution for S3
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'bakaut/vscode' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/offline/first-linux-build')
         uses: actions/upload-artifact@v4
         with:
           name: s3-linux-amd64
@@ -199,7 +199,7 @@ jobs:
           archive: false
           if-no-files-found: error
       - name: Stage macOS distribution for S3
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'bakaut/vscode' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/offline/first-linux-build')
         uses: actions/upload-artifact@v4
         with:
           name: s3-macos-${{ matrix.arch }}
@@ -208,7 +208,7 @@ jobs:
           retention-days: 3
   publish-s3:
     name: Publish and verify Yandex Object Storage
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'bakaut/vscode' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/offline/first-linux-build')
     needs: [linux-amd64, macos]
     runs-on: ubuntu-24.04
     permissions:
